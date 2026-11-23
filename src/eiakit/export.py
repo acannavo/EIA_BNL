@@ -7,6 +7,9 @@ Per run, in studies/<study>/export/:
   <run>_Jz_vs_time.csv   the calibrated distributions J_z(t) on a common time grid
   <run>_points.csv       the measured points (one per deflector voltage) with the
                          voltage, velocity, energy, raw EIA yield and the per-eV value
+  <run>_FC_average.csv   the averaged Faraday-cup trace used by the calibration, at the
+                         FC distance L_FC and scaled to 1 m, next to the EIA sum it is
+                         matched to
 
 What the signal is (untitled27, kept by the calibration stage):
   signal = EIA yield x z x CFY_1m x CFArea x CFCurrent        ("yield x z", charge-weighted)
@@ -116,7 +119,60 @@ def export_run(db, run, ck: dict, out_dir: Path, n_grid: int = 2000) -> list[Pat
         "U_V empty: the calibration predates the voltage record - run the run again",
     ])
     f2.write_text(head + pts.to_csv(index=False, float_format="%.8g"), encoding="utf-8")
-    return [f1, f2]
+    files = [f1, f2]
+    f3 = export_fc(run, ck, out_dir, L)
+    if f3 is not None:
+        files.append(f3)
+    return files
+
+
+def export_fc(run, ck: dict, out_dir: Path, L_EIA: float, max_points: int = 50000):
+    """The averaged FC trace (baseline removed) at L_FC and scaled to 1 m, in volts and as
+    a current density, with the EIA sum over all charge states on the same 1 m time axis
+    (the two curves the calibration matches). None when the run's calibration used a
+    fixed CFY / FC peak instead of FC traces."""
+    t, v = ck.get("fc_average", (None, None))
+    if t is None:
+        return None
+    t, v = np.asarray(t, float), np.asarray(v, float)
+    if len(t) > max_points:
+        g = np.linspace(t.min(), t.max(), max_points)
+        v, t = np.interp(g, t, v), g
+    L_FC = float(ck.get("L_FC", run.fc.L_m))
+    area, cur = ck.get("CFArea", np.nan), ck.get("CFCurrent", np.nan)   # 1/(pi r^2), 1/R
+    j_L = v * cur * area                                  # A / cm^2 at L_FC
+    t1m = t / L_FC
+    j_1m = j_L * L_FC ** 3
+    t_eia = np.asarray(ck["corrected_tof_1m"], float)
+    eia_sum = sum(np.asarray(y, float) for y in ck["corrected_spectra_1m"].values())
+    inside = (t1m >= t_eia.min()) & (t1m <= t_eia.max())
+    eia_on_fc = np.where(inside, np.interp(t1m, t_eia, eia_sum), np.nan)
+    df = pd.DataFrame({"t_us_at_L_FC": t * 1e6, "t_1m_us_per_m": t1m * 1e6,
+                       "FC_V_minus_baseline (at L_FC)": v,
+                       "FC_A_per_cm2 (at L_FC)": j_L,
+                       "FC_A_per_cm2_1m (x L_FC^3)": j_1m,
+                       "EIA_sum_over_z signal_1m (yield x z)": eia_on_fc})
+    f = out_dir / f"{run.key}_FC_average.csv"
+    pk_t = ck.get("fc_peak_t_s")
+    head = "".join(f"# {s}\n" for s in [
+        f"run: {run.key}  target: {run.target}",
+        f"Faraday cup: flight length L_FC = {L_FC:.6g} m, aperture area = "
+        f"{1 / area:.6g} cm^2 (CFArea = {area:.6g} /cm^2), load R = {1 / cur:.6g} ohm",
+        f"average of the FC shots used by the calibration, baseline "
+        f"{ck.get('fc_baseline_V', float('nan')):.6g} V removed; peak "
+        f"{ck.get('fc_peak_V', float('nan')):.6g} V"
+        + (f" at {float(pk_t) * 1e6:.4g} us" if pk_t is not None else ""),
+        "FC_A_per_cm2 = V / R / area (current density at L_FC); scaled to 1 m: "
+        "t_1m = t / L_FC, j_1m = j(L_FC) x L_FC^3 (area ~ L^2, arrival-time spread ~ L)",
+        f"EIA_sum_over_z: the sum of the signal_1m (yield x z) columns of _Jz_vs_time.csv "
+        f"(all species), on this 1 m time axis (L_EIA = {L_EIA:.6g} m); 'yield x z' is "
+        "charge-weighted, like the FC current, which is why the calibration compares them",
+        f"calibration: CFY_1m = {ck.get('CFY_1m', float('nan')):.6g} - with the 'peak' "
+        "method the maxima of FC_A_per_cm2_1m and EIA_sum_over_z have the same height (not "
+        "necessarily at the same time)",
+    ])
+    f.write_text(head + df.to_csv(index=False, float_format="%.8g"), encoding="utf-8")
+    return f
 
 
 def export_study(db, study_name: str, processed: Path, studies_root: Path,
@@ -134,7 +190,8 @@ def export_study(db, study_name: str, processed: Path, studies_root: Path,
             continue
         fs = export_run(db, run, load_calibration_h5(h5), out, n_grid)
         files += fs
-        log(f"  {key}: {fs[0].name}, {fs[1].name}")
+        log(f"  {key}: " + ", ".join(f.name for f in fs)
+            + ("" if len(fs) > 2 else " (no FC traces: fixed calibration factor)"))
     (out / "README.txt").write_text(__doc__.strip() + "\n", encoding="utf-8")
     log(f"  -> {out}")
     return files

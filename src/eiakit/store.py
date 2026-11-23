@@ -58,6 +58,8 @@ def _write_h5(path: Path, res: dict, attrs: dict | None) -> None:
                   "fc_baseline_V", "fc_peak_V", "eia_sum_peak", "total_integral",
                   "total_integral_eia"):
             h.attrs[k] = float(res[k])
+        if res.get("fc_peak_t_s") is not None:
+            h.attrs["fc_peak_t_s"] = float(res["fc_peak_t_s"])
         h.attrs["signal"] = "charge"            # J_z with the factor z inside (legacy)
         for k, v in (attrs or {}).items():
             h.attrs[k] = json.dumps(v) if isinstance(v, (dict, list)) else v

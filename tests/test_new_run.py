@@ -171,7 +171,16 @@ def test_cbs_points_carry_their_voltage_and_stale_warning(env):
     from eiakit.export import export_run
     from eiakit.store import load_calibration_h5
     ck = load_calibration_h5(env / "processed" / "20251120" / "20_calibration" / "spectra.h5")
-    f1, f2 = export_run(db, run, ck, env / "export")
+    f1, f2, f3 = export_run(db, run, ck, env / "export")
+    fc = pd.read_csv(f3, comment="#")
+    assert "L_FC = " in f3.read_text(encoding="utf-8")
+    L_FC = float(ck["L_FC"])
+    assert np.allclose(fc["FC_A_per_cm2_1m (x L_FC^3)"], fc["FC_A_per_cm2 (at L_FC)"] * L_FC ** 3)
+    assert np.allclose(fc.t_1m_us_per_m, fc.t_us_at_L_FC / L_FC)
+    late = fc.t_us_at_L_FC >= 1.0                       # after the laser pickup (fc_peak_t_min)
+    pk_fc = fc["FC_A_per_cm2_1m (x L_FC^3)"][late].max()
+    pk_eia = fc["EIA_sum_over_z signal_1m (yield x z)"].max()
+    assert abs(pk_fc / pk_eia - 1) < 0.05                # the 'peak' calibration
     txt = f1.read_text(encoding="utf-8")
     assert "L_EIA = " in txt and "yield x z" in txt and "scaled to a 1 m flight path" in txt
     pts = pd.read_csv(f2, comment="#")
