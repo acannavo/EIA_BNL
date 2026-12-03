@@ -23,8 +23,32 @@ def _settings_hash(db, st) -> str:
                         "analysis": db.pipeline.get("analysis", {})})
 
 
-def _load_ck(db, run, source, data_root, processed):
-    """Checkpoint-like dict of a run + the run_id it came from."""
+class StaleInput(RuntimeError):
+    """A study input (calibration of a run) is older than what it depends on."""
+
+
+def fit_file_id(db, run, data_root) -> str:
+    """Which CBS fit file a run's CBS results come from and its content hash: the fit store
+    (fits/<run>/cbs_fit.json) if there is one, else the legacy CBS_fit_results file. Kept
+    in the study manifests so a refit in the CBS tab makes the study parts stale."""
+    from .cbs_store import default_fits_root, legacy_fit_path, store_path
+    root = default_fits_root()
+    p = store_path(root, run) if root is not None else None
+    if p is None or not p.is_file():
+        p = legacy_fit_path(run, data_root)
+    if p is None or not Path(p).is_file():
+        return "none"
+    return f"{Path(p).name}:{sha256_file(p)[:16]}"
+
+
+def _fit_ids(db, keys, data_root) -> dict:
+    return {k: fit_file_id(db, db.run(k), data_root) for k in keys}
+
+
+def _load_ck(db, run, source, data_root, processed, allow_stale: bool = False, log=None):
+    """Checkpoint-like dict of a run + the run_id it came from. A calibration that is
+    stale (its peaks, inputs or settings changed since it ran) is refused - the study
+    would mix old numbers with new settings - unless allow_stale (then a warning)."""
     if source == "legacy":
         from .legacy import load_checkpoint
         p = run.folder(data_root) / "EIA-Results" / "pipeline_checkpoint.npy"
@@ -34,12 +58,24 @@ def _load_ck(db, run, source, data_root, processed):
     man = read_manifest(processed, run, st)
     if man is None or not man.get("ok"):
         raise RuntimeError(f"{run.key}: calibration stage not run (eiakit run {run.key!r})")
+    from .pipeline import stage_status
+    sst = stage_status(db, run, "calibration", data_root, processed)
+    if sst["state"] != "ok":
+        reasons = sst.get("reasons", [])
+        msg = (f"{run.key}: calibration is {sst['state']} (" + "; ".join(reasons)
+               + f") - rerun it (eiakit run {run.key!r})")
+        # only the eiakit code changed: the numbers are very likely the same -> warn
+        code_only = all(r.startswith("code changed") for r in reasons)
+        if not (allow_stale or code_only):
+            raise StaleInput(msg + " or pass --allow-stale")
+        (log or print)(f"  WARNING {msg}; used anyway"
+                       + ("" if code_only else " (--allow-stale)"))
     return load_calibration_h5(Path(processed) / run.key / st.folder / "spectra.h5"), \
         man["run_id"]
 
 
 def powerlaw(db, study_name, data_root, processed, studies_root, source="pipeline",
-             formats=("pdf", "png"), log=print) -> dict:
+             formats=("pdf", "png"), log=print, allow_stale: bool = False) -> dict:
     """zbar(E) power laws, Sheil-style spectra, per-z summaries (plot_eia_powerLaw_test)."""
     from .analysis import analyze_zbar, compute_sheil, load_dataset, reference_prefactor, summarize
     from .figures import powerlaw as pw
@@ -51,7 +87,7 @@ def powerlaw(db, study_name, data_root, processed, studies_root, source="pipelin
     recs, upstream, fits, summ = [], {}, [], []
     for key in st.all_runs():
         run = db.run(key)
-        ck, rid = _load_ck(db, run, source, data_root, processed)
+        ck, rid = _load_ck(db, run, source, data_root, processed, allow_stale, log)
         upstream[key] = rid
         ds = load_dataset(db, run, ck, st)
         a = analyze_zbar(ds, st.zbar, db.pipeline.get("analysis"))
@@ -66,7 +102,8 @@ def powerlaw(db, study_name, data_root, processed, studies_root, source="pipelin
         summ.append(summarize(ds).assign(run=key, dataset=ds.name))
         if f:
             log(f"  {ds.name:<10} zbar = {f['C']:.4g} E^{f['b']:.4f} (+/- {f['sig_b']:.4f}), "
-                f"n = {f['n']:.3f}, R2 = {f['r2']:.4f}, E in [{f['E_lo']:.1f}, "
+                f"n = {f['n']:.3f} +/- {f['sig_n']:.3f}, R2 = {f['r2']:.4f}, "
+                f"E in [{f['E_lo']:.1f}, "
                 f"{f['E_hi']:.1f}] eV ({f['npts']} pts); yield {S['yield_sr']:.3e} /sr/shot")
     ref = reference_prefactor(recs)
     log(f"  reference line zbar = {ref['C']:.4g} E^{ref['exponent']} ({ref['npts']} points)")
@@ -81,9 +118,14 @@ def powerlaw(db, study_name, data_root, processed, studies_root, source="pipelin
     for name, f in figs.items():
         if formats:
             save(f, out / name, formats=formats)
-    cols = ["dataset", "C", "b", "sig_b", "n", "sig_n", "r2", "E_lo", "E_hi", "npts",
+    cols = ["dataset", "C", "b", "sig_b", "n", "sig_n", "sig_b_ols", "r2", "E_lo", "E_hi",
+            "npts",
             "yield_ions_sr_shot", "excluded_z"]
-    items = [("p", f"Study {study_name}, source: {source}. Charge states in excluded_z are "
+    items = [("p", "Uncertainties of b and n: block bootstrap over 30 contiguous blocks in "
+                   "log E (the z-bar points are an interpolated grid, strongly correlated); "
+                   "sig_b_ols is the least-squares value, which treats every grid point as "
+                   "independent and is far too small - not an uncertainty."),
+             ("p", f"Study {study_name}, source: {source}. Charge states in excluded_z are "
                    f"removed everywhere. Click a legend entry to hide it, double-click to "
                    f"show only it."),
              ("table", fits_df[[c for c in cols if c in fits_df]], "zbar = C E^b fits"),
@@ -127,11 +169,22 @@ def study_status(db, study_name, part, data_root, processed, studies_root) -> di
                     else st.runs)
         if set(man.get("upstream", {})) != set(expected):
             reasons.append("runs of the study changed")
+        for key, fid in man.get("fit_files", {}).items():
+            if key in db.run_keys and fit_file_id(db, db.run(key), data_root) != fid:
+                reasons.append(f"CBS fit of {key} changed")
+        if stage.name == "calibration":
+            from .pipeline import stage_status
+            for key in man.get("upstream", {}):
+                if key in db.run_keys:
+                    sst = stage_status(db, db.run(key), "calibration", data_root, processed)
+                    if sst["state"] == "stale" and not all(
+                            r.startswith("code changed") for r in sst["reasons"]):
+                        reasons.append(f"calibration of {key} is stale (rerun the run)")
     return {"state": "stale" if reasons else "ok", "reasons": reasons}
 
 
 def cbs(db, study_name, data_root, processed, studies_root, source="pipeline",
-        formats=("pdf", "png"), log=print) -> dict:
+        formats=("pdf", "png"), log=print, allow_stale: bool = False) -> dict:
     """CBS component figures (plot_cbs_multipanel_v2): velocity, picks, area_fwhm per laser
     energy, fit_summary; tables of every component and of the mean +/- std lines."""
     from .cbs_study import component_means, study_components
@@ -207,7 +260,7 @@ def cbs(db, study_name, data_root, processed, studies_root, source="pipeline",
                ", ".join(f"{n} = {getattr(r, n):.4g}" for n in ("a", "b", "c")
                          if np.isfinite(getattr(r, n))))
         log(f"  E_slow {r.peak:<5} {r.dataset:<22} {r.model:<9} {par}  R2 = {r.R2:.4f}  "
-            f"AIC = {r.AIC:.1f}{'  <- best' if r.best_by_AIC else ''}")
+            f"AICc = {r.AICc:.1f}{'  <- best' if r.best_by_AICc else ''}")
     for name, f in figs.items():
         if formats:
             save(f, out / name, formats=formats)
@@ -232,7 +285,8 @@ def cbs(db, study_name, data_root, processed, studies_root, source="pipeline",
               ("p", "E = m u²/2 at the peak of each fitted slow CBS component (bars: the "
                     "picked half-maximum points), fitted with E = A (z+1)^B (Poirier et "
                     "al. 2023), E = a + b z and E = a + b z + c z² (unweighted least "
-                    "squares). 'best' / best_by_AIC: the lowest AIC = n ln(SS/n) + 2k, which "
+                    "squares). 'best' / best_by_AICc: the lowest AICc = n ln(SS/n) + 2k + "
+                    "2k(k+1)/(n-k-1) (AIC with the small-sample correction), which "
                     "penalises the extra parameter of the quadratic law. The literature "
                     "panel applies the same fits to the published points as a check."),
               figs["slow_energy"]]
@@ -255,6 +309,7 @@ def cbs(db, study_name, data_root, processed, studies_root, source="pipeline",
            "created": time.strftime("%Y-%m-%d %H:%M:%S"), "eiakit": __version__,
            "git": git_commit(), "settings_hash": _settings_hash(db, st),
            "upstream": upstream, "upstream_stage": "cbs",
+           "fit_files": _fit_ids(db, st.all_runs(), data_root),
            "outputs": sorted(p.name for p in out.iterdir() if p.name != "manifest.json")}
     (out / "manifest.json").write_text(json.dumps(man, indent=2, default=str),
                                        encoding="utf-8")
@@ -262,7 +317,7 @@ def cbs(db, study_name, data_root, processed, studies_root, source="pipeline",
 
 
 def reconstruction(db, study_name, data_root, processed, studies_root, source="pipeline",
-                   formats=("pdf", "png"), log=print) -> dict:
+                   formats=("pdf", "png"), log=print, allow_stale: bool = False) -> dict:
     """Representative charge states with their CBS decomposition and residuals
     (plot_reconstructed_charge_states_v2); component names from the db."""
     from .cbs import run_model
@@ -275,7 +330,7 @@ def reconstruction(db, study_name, data_root, processed, studies_root, source="p
     cols, upstream, rows = [], {}, []
     for pnl in st.reconstruction.panels:
         run = db.run(pnl.run)
-        ck, rid = _load_ck(db, run, source, data_root, processed)
+        ck, rid = _load_ck(db, run, source, data_root, processed, allow_stale, log)
         upstream[run.key] = rid
         rm = run_model(db, run, data_root, ck)
         if rm["status"] != "ok":
@@ -304,7 +359,7 @@ def reconstruction(db, study_name, data_root, processed, studies_root, source="p
     man = {"study": study_name, "part": "reconstruction", "source": source,
            "created": time.strftime("%Y-%m-%d %H:%M:%S"), "eiakit": __version__,
            "git": git_commit(), "settings_hash": _settings_hash(db, st),
-           "upstream": upstream,
+           "upstream": upstream, "fit_files": _fit_ids(db, list(upstream), data_root),
            "outputs": sorted(p.name for p in out.iterdir() if p.name != "manifest.json")}
     (out / "manifest.json").write_text(json.dumps(man, indent=2, default=str),
                                        encoding="utf-8")
@@ -312,7 +367,7 @@ def reconstruction(db, study_name, data_root, processed, studies_root, source="p
 
 
 def collapse(db, study_name, data_root, processed, studies_root, source="pipeline",
-             formats=("pdf", "png"), log=print) -> dict:
+             formats=("pdf", "png"), log=print, allow_stale: bool = False) -> dict:
     """Velocity collapse u2/u1 = z/z* from the J_z(t) peaks and from the CBS fits
     (plot_collapse_v2), slow-branch energy scaling, literature, peak-check figures."""
     from . import collapse as C
@@ -327,7 +382,7 @@ def collapse(db, study_name, data_root, processed, studies_root, source="pipelin
     upstream, dsets, pk = {}, [], []
     for key in st.runs:
         run = db.run(key)
-        ck, rid = _load_ck(db, run, source, data_root, processed)
+        ck, rid = _load_ck(db, run, source, data_root, processed, allow_stale, log)
         upstream[key] = rid
         ds = load_dataset(db, run, ck, st)
         dsets.append(ds)
@@ -354,14 +409,16 @@ def collapse(db, study_name, data_root, processed, studies_root, source="pipelin
                 f"{s['u1']:.1f} km/s  R2 = {s['R2']:.3f} ({len(s['z'])} slow)")
             fits.append({"source": src, "run": s["run"], "element": s["element"],
                          "energy_mJ": s["energy_mJ"], "zstar": s["zstar"],
-                         "se_zstar": s["se_zstar"], "s_dim": s["s"], "se_s": s["se_s"],
+                         "se_zstar": s["se_zstar"], "se_zstar_ols": s.get("se_zstar_ols"),
+                         "s_dim": s["s"], "se_s": s["se_s"],
                          "s_phys_kms": s["s"] * s["u1"], "u1_kms": s["u1"], "R2": s["R2"],
                          "n_slow": len(s["z"]), "n_fast": s["n_fast"]})
             ef = s["efit"]
             efits.append({"source": src, "run": s["run"],
                           **{k: v for k, v in ef.items() if k not in ("z", "E2_keV")}})
         log(f"    joint z* = {j['zstar']:.2f} +/- {j['se']:.2f} ({j['rms_pct']:.0f}% rms, "
-            f"{j['n']} datasets)")
+            f"{j['n']} datasets; chi2_red {j['chi2_red']:.1f}, statistical +/- "
+            f"{j['se_stat']:.2f})")
         fits.append({"source": src, "run": "joint", "zstar": j["zstar"], "se_zstar": j["se"],
                      "rms_pct": j["rms_pct"], "n_datasets": j["n"]})
         figs[f"collapse_{src}"] = cf.collapse(ser, j, lit, f"Collapse: {title}")
@@ -389,7 +446,7 @@ def collapse(db, study_name, data_root, processed, studies_root, source="pipelin
     man = {"study": study_name, "part": "collapse", "source": source,
            "created": time.strftime("%Y-%m-%d %H:%M:%S"), "eiakit": __version__,
            "git": git_commit(), "settings_hash": _settings_hash(db, st),
-           "upstream": upstream,
+           "upstream": upstream, "fit_files": _fit_ids(db, list(upstream), data_root),
            "outputs": sorted(p.name for p in out.iterdir() if p.name != "manifest.json")}
     (out / "manifest.json").write_text(json.dumps(man, indent=2, default=str),
                                        encoding="utf-8")

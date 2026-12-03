@@ -28,6 +28,7 @@ Command line entry point:  ``eiakit <command>``
                                     runs what is missing or stale, in dependency order;
                                     each stage writes processed/<KEY>/<stage>/manifest.json
     eiakit study NAME [--part P ...] [--source pipeline|legacy] [--html-only] [--status]
+                     [--allow-stale]
                                     cross-run figures (PDF, PNG, one HTML page) and tables
                                     in studies/<NAME>/<part>/
     eiakit snapshot NAME --label L [--source pipeline|legacy] [--note TEXT]
@@ -541,7 +542,8 @@ def cmd_study(args) -> int:
             continue
         print(f"{args.name} / {part} (source: {args.source})")
         res = getattr(S, part)(db, args.name, paths.data, paths.processed, paths.studies,
-                               source=args.source, formats=fmts)
+                               source=args.source, formats=fmts,
+                               allow_stale=args.allow_stale)
         print(f"  -> {res['out']}")
     return 0
 
@@ -858,6 +860,9 @@ def main(argv=None) -> int:
                    help="pipeline: calibration stage outputs (default); legacy: checkpoints")
     p.add_argument("--html-only", action="store_true", help="skip PDF / PNG")
     p.add_argument("--status", action="store_true", help="only say whether it is up to date")
+    p.add_argument("--allow-stale", action="store_true",
+                   help="use calibrations that are stale (older than their peaks / inputs / "
+                        "settings) with a warning instead of stopping")
     p.set_defaults(func=cmd_study)
     p = sub.add_parser("export", help="CSV of the charge-state time distributions of a "
                                       "study's runs (studies/<study>/export)")

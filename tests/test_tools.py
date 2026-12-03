@@ -203,7 +203,7 @@ def test_slow_energy_laws():
     lit = literature_points(load_database().literature, ["poirier_2023_sn"])
     t = fit_table(__import__("pandas").DataFrame(columns=["species", "energy_mJ", "z", "E_eV"]),
                   lit)
-    best = t[t.best_by_AIC].model.tolist()
+    best = t[t.best_by_AICc].model.tolist()
     assert best == ["poirier"]                              # Poirier's own law wins on Sn
 
 

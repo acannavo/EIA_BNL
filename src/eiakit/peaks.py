@@ -421,7 +421,8 @@ def replay_run(db, run, data_root, voltages=None, max_clicks=None, deep=False, d
     settings = dict(db.pipeline["peaks"])
     if max_clicks is not None:
         settings["max_u_clicks"] = max_clicks
-    gui_masses = {int(k): float(v) for k, v in settings.pop("gui_masses", {}).items()}
+    settings.pop("gui_masses", None)
+    gui_masses = db.label_masses()
     leg = run.legacy
     rule = leg.peaks_grid if leg else "max"
     profile_name = leg.profile_peaks if leg else "legacy_untitled28"

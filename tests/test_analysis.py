@@ -62,7 +62,9 @@ def test_collapse_fit_through_origin_and_joint():
     f = fit_through_origin(z, z / 12.5)
     assert f["zstar"] == pytest.approx(12.5) and f["R2"] == pytest.approx(1.0)
     j = weighted_joint([10.0, 12.0], [1.0, 1.0])
-    assert j["zstar"] == pytest.approx(11.0) and j["se"] == pytest.approx(1 / np.sqrt(2))
+    assert j["zstar"] == pytest.approx(11.0) and j["se_stat"] == pytest.approx(1 / np.sqrt(2))
+    assert j["chi2_red"] == pytest.approx(2.0)                      # Birge ratio sqrt(2)
+    assert j["se"] == pytest.approx(1.0)
     assert j["rms_pct"] == pytest.approx(100 / 11)
 
 

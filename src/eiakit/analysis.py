@@ -201,7 +201,33 @@ def zbar_options(analysis: dict | None) -> dict:
             "fill": a.get("zbar_fill", "zero")}
 
 
-def fit_power_law(E_eV, zbar, valid, e_range=None):
+def block_bootstrap_slope(x, y, blocks: int = 30, n_boot: int = 400, seed: int = 0) -> float:
+    """Standard deviation of the least-squares slope of y(x) under a block bootstrap:
+    the points (sorted by x) are cut into `blocks` contiguous blocks, which are resampled
+    with replacement. The z-bar(E) points come from an interpolated grid and are strongly
+    correlated (residual autocorrelation ~1 over hundreds of points), so the OLS error,
+    which assumes independent points, is far too small (it shrinks as 1/sqrt(grid size));
+    contiguous blocks keep that correlation. Exact block sums, no refits."""
+    o = np.argsort(x)
+    x, y = np.asarray(x, float)[o], np.asarray(y, float)[o]
+    parts = [p for p in np.array_split(np.arange(len(x)), min(blocks, len(x))) if len(p)]
+    S = np.array([[len(p), x[p].sum(), y[p].sum(), (x[p] ** 2).sum(), (x[p] * y[p]).sum()]
+                  for p in parts])
+    rng = np.random.default_rng(seed)
+    T = S[rng.integers(0, len(parts), (n_boot, len(parts)))].sum(axis=1)
+    n, sx, sy, sxx, sxy = T.T
+    den = n * sxx - sx ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        b = (n * sxy - sx * sy) / den
+    b = b[np.isfinite(b)]
+    return float(np.std(b, ddof=1)) if len(b) > 1 else float("nan")
+
+
+def fit_power_law(E_eV, zbar, valid, e_range=None, boot_blocks: int = 30,
+                  boot_n: int = 400):
+    """log10 zbar = log10 C + b log10 E on the valid grid points. sig_b: block-bootstrap
+    error (block_bootstrap_slope; the points are an interpolated, correlated grid);
+    sig_b_ols: the ordinary least-squares error (kept for reference, NOT an uncertainty)."""
     m = valid & np.isfinite(zbar) & (zbar > 0) & (E_eV > 0)
     if e_range is not None:
         lo, hi = e_range
@@ -215,9 +241,11 @@ def fit_power_law(E_eV, zbar, valid, e_range=None):
     (b, a), cov = np.polyfit(x, y, 1, cov=True)
     res = y - (a + b * x)
     r2 = 1.0 - np.sum(res ** 2) / np.sum((y - y.mean()) ** 2)
-    sb = float(np.sqrt(cov[0, 0]))
+    sb_ols = float(np.sqrt(cov[0, 0]))
+    sb = block_bootstrap_slope(x, y, boot_blocks, boot_n)
     return {"C": float(10 ** a), "b": float(b), "sig_b": sb, "n": float(1 / b),
-            "sig_n": sb / b ** 2, "r2": float(r2), "E_lo": float(E_eV[m].min()),
+            "sig_n": sb / b ** 2, "sig_b_ols": sb_ols, "boot_blocks": int(boot_blocks),
+            "r2": float(r2), "E_lo": float(E_eV[m].min()),
             "E_hi": float(E_eV[m].max()), "npts": int(m.sum())}
 
 

@@ -260,7 +260,7 @@ def half_maximum_edges(t_s, y):
     t_s, y = np.asarray(t_s, dtype=float), np.asarray(y, dtype=float)
     pk = int(np.argmax(y))
     half = y[pk] / 2.0
-    lc = np.where(np.diff(np.sign(y[:pk] - half)))[0]
+    lc = np.where(np.diff(np.sign(y[:pk + 1] - half)))[0]   # up to and including the peak
     rc = np.where(np.diff(np.sign(y[pk:] - half)))[0]
     if len(lc) == 0 or len(rc) == 0:
         return np.nan, np.nan

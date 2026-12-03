@@ -14,6 +14,12 @@ stored values do not say which (origin_of() classifies them).
 Everything the later stages use (areas, fractions, fitted peak / FWHM, chi2) is a
 deterministic function of the stored (kT, V0, A, window) and the checkpoint:
 replay_fit_file() recomputes it and compares with the legacy fit and areas files.
+
+"chi2" here is a FIT SCORE, not a statistical chi-square: the residuals are divided by
+denom(d) = max(d, floor), the signal itself (Poisson-like, in arbitrary units of
+interpolated yield on a dense grid of correlated points), not by a measured variance. So
+chi2/dof is useful to compare fits of the same spectrum, not as a goodness-of-fit test
+(chi2/dof ~ 1 means nothing in particular) and not to derive parameter errors.
 """
 from __future__ import annotations
 
@@ -79,6 +85,16 @@ def exp_voltages(ck: dict, mass_labels) -> dict | None:
                             for k in ks])
         out[z] = u[np.argsort(t, kind="stable")]
     return out
+
+
+def _trapz_segments(y, t, mask) -> float:
+    """Trapezoid integral of y(t) over the points where mask is true, each contiguous run
+    separately: separate windows are not bridged across the gap between them."""
+    idx = np.flatnonzero(mask)
+    if len(idx) < 2:
+        return 0.0
+    runs = np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
+    return float(sum(_trapz(y[r], t[r]) for r in runs if len(r) > 1))
 
 
 # ---- model -----------------------------------------------------------------------------
@@ -183,6 +199,8 @@ class CBSModel:
                                                                 float(self.tus.max()))
 
     def denom(self, d):
+        """Weight of the fit score: the signal, floored (not a variance; see the module
+        docstring)."""
         floor = self.noise_floor
         if self.weight_floor_frac > 0 and np.size(d):
             floor = max(floor, self.weight_floor_frac * float(np.max(d)))
@@ -262,7 +280,7 @@ class CBSModel:
         um = np.zeros(tus.size, bool)
         for c in act:
             um |= self.mask(c)
-        union = float(_trapz(curve[um], tus[um])) if um.sum() > 1 else 0.0
+        union = _trapz_segments(curve, tus, um)
         q = self.e_C * (1.0 if self.per_ion else z)
         rows, tot_full, tot_win = [], 0.0, 0.0
         for k, c in enumerate(act):

@@ -127,7 +127,8 @@ class PeakSession:
         traces = {rep: read_trace(p, fmt) for rep, p in sorted(files.items())}
         tof, y = average_repeats([traces[r] for r in sorted(traces)])
         settings = dict(db.pipeline["peaks"])
-        gui = {int(k): float(v) for k, v in settings.pop("gui_masses", {}).items()}
+        settings.pop("gui_masses", None)
+        gui = db.label_masses()
         if run.is_new:
             # new run: the fits of the peaks stage are the reference; same lines, same
             # window-centre factor k of this voltage

@@ -8,7 +8,8 @@ Slow-component kinetic energy versus charge state, E(z), fitted with three laws:
 E = m u^2 / 2 from the fitted peak velocity of each slow CBS component (u_fit); the
 bars come from the half-maximum points picked in the fitter (u_left / u_right).
 Unweighted least squares on E (as a fit to the published points); compared by R^2, the
-rms relative residual and AIC = n ln(SS/n) + 2k (lower = better, penalises parameters).
+rms relative residual and AICc = n ln(SS/n) + 2k + 2k(k+1)/(n-k-1) (lower = better;
+the small-sample correction matters here, with 4-10 charge states per dataset).
 The same fits on the literature E_slow points (Poirier Sn, Kondrashev Nb) check the
 procedure.
 """
@@ -35,6 +36,16 @@ LAWS_ENERGY = ("poirier", "linear", "power")          # E at the dN/dE peak (Poi
 def energy_eV(u_kms, m_amu: float, amu_kg: float, e_C: float):
     """Kinetic energy (eV) of an ion of mass m_amu moving at u (km/s)."""
     return 0.5 * m_amu * amu_kg * (np.asarray(u_kms, float) * 1e3) ** 2 / e_C
+
+
+def aicc(n: int, ss: float, k: int) -> float:
+    """Small-sample Akaike criterion of a least-squares fit with k parameters:
+    n ln(SS/n) + 2k + 2k(k+1)/(n-k-1); +inf when n <= k+1 (not defined)."""
+    if ss <= 0:
+        return -np.inf
+    if n - k - 1 <= 0:
+        return np.inf
+    return float(n * np.log(ss / n) + 2 * k + 2 * k * (k + 1) / (n - k - 1))
 
 
 def fit_models(z, E, models=LAWS_TIME) -> list[dict]:
@@ -75,7 +86,8 @@ def fit_models(z, E, models=LAWS_TIME) -> list[dict]:
         r.update(status="ok", params=[float(v) for v in p], errors=[float(v) for v in err],
                  R2=1 - ss / tot if tot > 0 else np.nan,
                  rms_rel=float(np.sqrt(np.mean((res / np.where(E != 0, E, np.nan)) ** 2))),
-                 AIC=float(len(z) * np.log(ss / len(z)) + 2 * k) if ss > 0 else -np.inf)
+                 AIC=float(len(z) * np.log(ss / len(z)) + 2 * k) if ss > 0 else -np.inf,
+                 AICc=aicc(len(z), ss, k))
         out.append(r)
     return out
 
@@ -118,16 +130,22 @@ def literature_points(lit: dict, names) -> dict:
     return out
 
 
+def best_model(fits) -> str | None:
+    """The law with the lowest finite AICc among the successful fits."""
+    good = [f for f in fits if f.get("status") == "ok" and np.isfinite(f.get("AICc", np.nan))]
+    return min(good, key=lambda f: f["AICc"])["model"] if good else None
+
+
 def fit_table(pts: pd.DataFrame, lit: dict, models=LAWS_TIME, peak: str = "") -> pd.DataFrame:
-    """One row per (dataset, law): parameters +/- errors, R^2, rms_rel, AIC, best."""
+    """One row per (dataset, law): parameters +/- errors, R^2, rms_rel, AIC, AICc and
+    best_by_AICc (the lowest AICc of the dataset)."""
     rows = []
     sets = [(f"{sp}, {mj:g} mJ", g.z.to_numpy(), g.E_eV.to_numpy(), sp, mj)
             for (sp, mj), g in pts.groupby(["species", "energy_mJ"], sort=False)]
     sets += [(lab, z, E, "literature", np.nan) for lab, (z, E) in lit.items()]
     for name, z, E, sp, mj in sets:
         fits = fit_models(z, E, models)
-        good = [f for f in fits if f.get("status") == "ok" and np.isfinite(f["AIC"])]
-        best = min(good, key=lambda f: f["AIC"])["model"] if good else None
+        best = best_model(fits)
         for f in fits:
             r = {"dataset": name, "peak": peak, "species": sp, "energy_mJ": mj,
                  "model": f["model"],
@@ -136,6 +154,7 @@ def fit_table(pts: pd.DataFrame, lit: dict, models=LAWS_TIME, peak: str = "") ->
                 r[pn] = f["params"][j] if "params" in f else np.nan
                 r[f"{pn}_err"] = f["errors"][j] if "errors" in f else np.nan
             r.update(R2=f.get("R2", np.nan), rms_rel=f.get("rms_rel", np.nan),
-                     AIC=f.get("AIC", np.nan), best_by_AIC=f["model"] == best)
+                     AIC=f.get("AIC", np.nan), AICc=f.get("AICc", np.nan),
+                     best_by_AICc=f["model"] == best)
             rows.append(r)
     return pd.DataFrame(rows)

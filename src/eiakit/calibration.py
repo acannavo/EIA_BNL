@@ -97,7 +97,10 @@ def calibrate(rows: pd.DataFrame, fc_traces, fc_baseline_V: float, eia, fc, pipe
     tof_common, interp, segs, m_values, z_values = interpolate_spectra(
         rows, int(pipeline["n_interp"]), pipeline.get("interp_fill", "zero"))
     summed = sum(interp.values())
-    max_val_sum = summed.max()
+    if not np.isfinite(summed).all():             # interp_fill = "nan": unmeasured = absent
+        summed = np.nansum(np.vstack(list(interp.values())), axis=0)
+    max_val_sum = float(np.nanmax(summed))
+    _check_positive("max of the summed EIA spectra", max_val_sum)
 
     method = pipeline.get("method", "peak")
     if method not in ("peak", "area"):
@@ -121,6 +124,10 @@ def calibrate(rows: pd.DataFrame, fc_traces, fc_baseline_V: float, eia, fc, pipe
             v = np.convolve(v, np.ones(w) / w, mode="same")
         tmin = pipeline.get("fc_peak_t_min_s")
         sel = t >= float(tmin) if tmin is not None else np.ones(t.shape, bool)
+        sel = sel & np.isfinite(v)
+        if not sel.any():
+            raise ValueError("calibration: the averaged FC trace has no finite sample in the "
+                             "peak search range")
         k = int(np.flatnonzero(sel)[np.argmax(v[sel])])
         return float(v[k]), float(t[k])
 
@@ -157,14 +164,20 @@ def calibrate(rows: pd.DataFrame, fc_traces, fc_baseline_V: float, eia, fc, pipe
     CFT_1m = 1.0 / L_EIA
     tof_1m = tof_common * CFT_1m
 
+    for name, val in (("FC peak (after baseline)", max_val_avg), ("CFY_1m", CFY_1m),
+                      ("CFY_EIA", CFY_EIA)):
+        _check_positive(name, val)
+
     def corr(y):                          # apply_corrections of untitled27
         return y * CFY_1m * CFArea * CFCurrent
 
     exp_points = {k: corr(s["Yield_scaled"].values) / L_EIA ** 3 for k, s in segs.items()}
     exp_tof = {k: s["TOF"].values for k, s in segs.items()}
     exp_U = {k: s["U"].to_numpy(float) for k, s in segs.items()}   # voltage of each point
-    integrals = {k: _trapz(corr(y), tof_1m) for k, y in interp.items()}
-    integrals_eia = {k: _trapz(corr(y) / L_EIA ** 3, tof_common) for k, y in interp.items()}
+    # unmeasured (NaN with interp_fill = "nan") counts as no signal in the integrals
+    integrals = {k: _trapz(corr(np.nan_to_num(y)), tof_1m) for k, y in interp.items()}
+    integrals_eia = {k: _trapz(corr(np.nan_to_num(y)) / L_EIA ** 3, tof_common)
+                     for k, y in interp.items()}
 
     return {
         "corrected_spectra": {k: corr(y) / L_EIA ** 3 for k, y in interp.items()},
@@ -187,6 +200,25 @@ def calibrate(rows: pd.DataFrame, fc_traces, fc_baseline_V: float, eia, fc, pipe
         "eia_sum_peak": float(max_val_sum),
         "fc_average": (fc_t, fc_v),
     }
+
+
+def _check_positive(name: str, value) -> None:
+    """Stop the calibration with a clear message instead of writing NaN / inf / <= 0
+    calibration factors into the spectra."""
+    v = float(value) if value is not None else float("nan")
+    if not np.isfinite(v) or v <= 0:
+        raise ValueError(f"calibration: {name} = {v!r} (must be finite and > 0) - check the "
+                         "FC traces, the FC baseline and the EIA peak rows")
+
+
+def _pretrigger_mean(traces) -> float:
+    """Mean of every FC trace before t = 0; an error if the traces have no pre-trigger."""
+    pre = np.concatenate([v[t < 0] for t, v in traces]) if traces else np.array([])
+    if pre.size == 0:
+        raise ValueError("calibration: the FC traces have no samples before t = 0 - the "
+                         "pre-trigger baseline cannot be computed (set baseline to a number "
+                         "or pick it in the FC baseline tool)")
+    return float(np.mean(pre))
 
 
 def legacy_fc_peak(legacy_ck: dict, fc) -> float:
@@ -315,7 +347,7 @@ def prepare_rows(db, run, data_root) -> dict:
                          "use 'all', 'last_per_mz' or 'last_save'"}
     n8, ov = [], pipe.get("overlaps", "keep_both")
     if ov == "nearest_line":                                       # N8
-        masses = {int(k): float(v) for k, v in db.pipeline["peaks"]["gui_masses"].items()}
+        masses = db.label_masses()
         rows, n8 = resolve_overlaps(rows, masses, run.mass_labels,
                                     float(pipe.get("overlap_res_floor", 0.002)))
     elif ov != "keep_both":
@@ -372,8 +404,7 @@ def run_calibration(db, run, data_root, fc_source="start", baseline="legacy",
         if old is None or not traces:
             if not traces:
                 return {"error": f"no FC traces in {fc_dirs(run, fc_source)}"}
-            pre = np.concatenate([v[t < 0] for t, v in traces])
-            B, how = float(np.mean(pre)), "pretrigger mean (no legacy checkpoint to recover)"
+            B, how = _pretrigger_mean(traces), "pretrigger mean (no legacy checkpoint to recover)"
         elif fc_source == "start":
             # on the legacy grid: the pedestal is what untitled27 used; a finer grid or
             # another peak estimator (N7) must change the FC peak, not the pedestal
@@ -391,20 +422,23 @@ def run_calibration(db, run, data_root, fc_source="start", baseline="legacy",
                 return {"error": "legacy pedestal with fc_source != start needs the start "
                                  "traces"}
             B0 = recover_fc_baseline(old, start, LEGACY_FC_GRID, run.eia, run.fc)
-            delta = B0 - float(np.mean(np.concatenate([v[t < 0] for t, v in start])))
-            traces = [(t, v - (float(np.mean(v[t < 0])) + delta)) for t, v in traces]
+            delta = B0 - _pretrigger_mean(start)
+            traces = [(t, v - (_pretrigger_mean([(t, v)]) + delta)) for t, v in traces]
             B = 0.0
             how = (f"per trace: pre-trigger mean + {delta * 1e3:.4f} mV (offset of the legacy "
                    f"pedestal on the start traces)")
     elif baseline == "pretrigger":
         if not traces:
             return {"error": f"no FC traces in {fc_dirs(run, fc_source)}"}
-        pre = np.concatenate([v[t < 0] for t, v in traces])
-        B, how = float(np.mean(pre)), f"mean of the FC signal before t = 0 ({pre.size} samples)"
+        B = _pretrigger_mean(traces)
+        n_pre = sum(int((t < 0).sum()) for t, _ in traces)
+        how = f"mean of the FC signal before t = 0 ({n_pre} samples)"
     else:
         B, how = float(baseline), "fixed value"
     if not traces and cfy is None and fc_peak is None:
         return {"error": f"no FC traces in {fc_dirs(run, fc_source)}"}
+    if not np.isfinite(B):
+        return {"error": f"FC baseline is not finite ({B!r}, {how})"}
     res = calibrate(rows, traces, B, run.eia, run.fc, pipe, cfy_1m_override=cfy,
                     fc_peak_override=fc_peak)
     info = {"run": run.key, "fc_source": fc_source, "fc_files": used, "fc_baseline_V": B,

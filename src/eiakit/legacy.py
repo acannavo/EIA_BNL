@@ -129,7 +129,10 @@ def resolve_overlaps(rows: pd.DataFrame, masses: dict[int, float], target_ms,
     keep, notes = [], []
     for f, g in rows.groupby("file", sort=False):
         g = g.copy()
-        mz = np.array([masses[int(m)] / z for m, z in zip(g.m, g.z, strict=True)])
+        # a label without a known mass: its number is the mass number (amu, close enough
+        # for the nearest-line test)
+        mz = np.array([masses.get(int(m), float(m)) / z
+                       for m, z in zip(g.m, g.z, strict=True)])
         c = g.TOF.values / np.sqrt(mz)
         is_t = g.m.isin(target_ms).values
         C = float(np.median(c[is_t] if is_t.any() else c))

@@ -347,6 +347,15 @@ class Database:
         p = self.profile(profile)
         return p.mass_amu_override.get(species, self.species[species].mass_amu)
 
+    def label_masses(self) -> dict[int, float]:
+        """{label m of the EIA peak files: mass in amu}: the [peaks] gui_masses of
+        pipeline.toml (the masses the legacy GUI used) and, for any label they lack, the
+        mass of the species whose data_labels hold it (species.toml)."""
+        out = {m: sp.mass_amu for sp in self.species.values() for m in sp.data_labels}
+        out.update({int(k): float(v)
+                    for k, v in self.pipeline.get("peaks", {}).get("gui_masses", {}).items()})
+        return out
+
     def mass_kg(self, species: str, profile: str | None = None) -> float:
         """Ion mass in kg as used by the given constants profile (legacy or corrected)."""
         return self.mass_amu(species, profile) * self.profile(profile).amu_kg

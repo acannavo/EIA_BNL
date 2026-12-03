@@ -170,13 +170,12 @@ FIT_NAMES = {"poirier": "A (z+1)^B (Poirier)", "linear": "linear", "quadratic": 
 
 
 def _fit_panel(p, z, E, lo=None, hi=None, label="slow", models=None):
-    from ..slow_energy import LAWS_TIME, PARAM_NAMES, curve, fit_models
+    from ..slow_energy import LAWS_TIME, PARAM_NAMES, best_model, curve, fit_models
     from .spec import Line
     p.add(ErrorBars(np.asarray(z, float), np.asarray(E, float), label, COLORS["slow"],
                     ylo=lo, yhi=hi, marker="s", size=4, group="data"))
     fits = fit_models(z, E, models or LAWS_TIME)
-    good = [f for f in fits if f.get("status") == "ok" and np.isfinite(f["AIC"])]
-    best = min(good, key=lambda f: f["AIC"])["model"] if good else None
+    best = best_model(fits)
     zz = np.linspace(min(z), max(z), 200)
     k = 0
     for f in fits:
@@ -196,7 +195,7 @@ def slow_energy(pts, columns, labels: dict | None = None, elements=("Al", "Nb"),
                 models=None, title="Slow component energy vs charge state",
                 bars: bool = True) -> Figure:
     """Slow component: E = m u²/2 per charge state with the laws; rows = elements,
-    columns = conditions. "best:" = lowest AIC."""
+    columns = conditions. "best:" = lowest AICc."""
     n = max(len(columns), 1)
     fig = Figure(rows=len(elements), cols=n, size_in=(3.4 * n, 2.9 * len(elements)),
                  height_px=380 * len(elements), letters=True, legend="figure", title=title)

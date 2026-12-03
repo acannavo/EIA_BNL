@@ -147,7 +147,10 @@ def test_zbar_power_law_matches_legacy_script(key):
     st = legacy_study()
     ck = load_checkpoint(ROOT / key / "EIA-Results" / "pipeline_checkpoint.npy")
     f = analyze_zbar(load_dataset(db, db.run(key), ck, st), st.zbar)["fit"]
-    new = (f"{f['C']:.4g}", f"{f['b']:.4f}", f"{f['sig_b']:.4f}", f"{f['n']:.3f}",
+    # the legacy script reported the OLS error (kept as sig_b_ols); sig_b is now the
+    # block-bootstrap error (review fix), checked in test_review_fixes / below
+    assert f["sig_b"] > f["sig_b_ols"]
+    new = (f"{f['C']:.4g}", f"{f['b']:.4f}", f"{f['sig_b_ols']:.4f}", f"{f['n']:.3f}",
            f"{f['r2']:.4f}", f"{f['E_lo']:.1f}", f"{f['E_hi']:.1f}", f["npts"])
     assert tuple(float(v) for v in new) == LEGACY_ZBAR[key]
 
@@ -216,10 +219,13 @@ def test_collapse_matches_legacy_script():
     for src, exp in LEGACY_COLLAPSE.items():
         ser = C.collapse_series(C.drop_excluded(peaks[src], st.exclude), cs.runs, masses, e_C,
                                 cs.min_fast_points)
-        got = {s["run"]: (round(s["zstar"], 2), round(s["se_zstar"], 2)) for s in ser}
-        j = C.weighted_joint([s["zstar"] for s in ser], [s["se_zstar"] for s in ser])
-        got["joint"] = (round(j["zstar"], 2), round(j["se"], 2))
+        # the legacy script: residual-only errors (se_zstar_ols) and an uninflated joint
+        # error (se_stat); the bootstrap / Birge values are larger by construction
+        got = {s["run"]: (round(s["zstar"], 2), round(s["se_zstar_ols"], 2)) for s in ser}
+        j = C.weighted_joint([s["zstar"] for s in ser], [s["se_zstar_ols"] for s in ser])
+        got["joint"] = (round(j["zstar"], 2), round(j["se_stat"], 2))
         assert got == exp, src
+        assert all(s["se_zstar"] > s["se_zstar_ols"] for s in ser)
 
 
 def test_cbs_store_roundtrip_reproduces_the_legacy_fit(tmp_path):

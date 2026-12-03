@@ -142,16 +142,47 @@ def fit_through_origin(z, ratio):
     return {"zstar": 1 / s, "R2": R2, "se_zstar": se_z, "s": s, "se_s": se_s}
 
 
+def bootstrap_zstar(z, u2, u_fast, n_boot: int = 2000, seed: int = 0) -> float:
+    """Standard deviation of z* = 1/s (u2/u1 = s z through the origin) when the slow points
+    (z, u2) and the fast points that make u1 are resampled with replacement: the
+    uncertainty of the fast mean u1 enters, with the SAME u1 for every ratio of the run
+    (the ratios are correlated through it)."""
+    z, u2, uf = (np.asarray(a, float) for a in (z, u2, u_fast))
+    if len(z) < 2 or len(uf) < 1:
+        return float("nan")
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(n_boot):
+        i = rng.integers(0, len(z), len(z))
+        zz = z[i]
+        if np.unique(zz).size < 2:
+            continue
+        u1 = uf[rng.integers(0, len(uf), len(uf))].mean()
+        r = u2[i] / u1
+        s = np.sum(zz * r) / np.sum(zz ** 2)
+        if s > 0:
+            out.append(1 / s)
+    return float(np.std(out, ddof=1)) if len(out) > 10 else float("nan")
+
+
 def weighted_joint(zstars, ses):
+    """Inverse-variance mean of the z* of the datasets. se: its error, inflated by the
+    Birge ratio sqrt(chi2/(n-1)) when the datasets scatter more than their errors allow
+    (se_stat: the uninflated value; chi2_red reported)."""
     z, se = np.asarray(zstars, float), np.asarray(ses, float)
     v = np.isfinite(z) & np.isfinite(se) & (se > 0)
     z, se = z[v], se[v]
     if not len(z):
-        return {"zstar": np.nan, "se": np.nan, "rms_pct": np.nan, "n": 0}
+        return {"zstar": np.nan, "se": np.nan, "se_stat": np.nan, "chi2_red": np.nan,
+                "rms_pct": np.nan, "n": 0}
     w = 1 / se ** 2
     zj = np.sum(w * z) / np.sum(w)
     rms = 100 * np.sqrt(np.mean((z - zj) ** 2)) / zj if len(z) > 1 else 0.0
-    return {"zstar": zj, "se": 1 / np.sqrt(np.sum(w)), "rms_pct": rms, "n": int(len(z))}
+    se_stat = 1 / np.sqrt(np.sum(w))
+    chi2_red = float(np.sum(w * (z - zj) ** 2) / (len(z) - 1)) if len(z) > 1 else np.nan
+    birge = np.sqrt(chi2_red) if np.isfinite(chi2_red) and chi2_red > 1 else 1.0
+    return {"zstar": zj, "se": se_stat * birge, "se_stat": se_stat, "chi2_red": chi2_red,
+            "rms_pct": rms, "n": int(len(z))}
 
 
 def energy_fits(z, u2_kms, m_kg, e_C):
@@ -162,16 +193,27 @@ def energy_fits(z, u2_kms, m_kg, e_C):
         ss = np.sum((y - y.mean()) ** 2)
         return 1 - np.sum((y - p) ** 2) / ss if ss > 0 else np.nan
 
+    from .slow_energy import aicc
+
+    def crit(p, k):
+        return aicc(len(E), float(np.sum((E - p) ** 2)), k)
+
     lz, lE = np.log(z), np.log(E)
     n, lA = np.polyfit(lz, lE, 1)
+    pow_E = np.exp(lA) * z ** n
     m1, b1 = np.polyfit(z, E, 1)
-    out = {"z": z, "E2_keV": E, "n_pow": n, "A_pow": np.exp(lA), "R2_pow": r2(lE, n * lz + lA),
-           "m1": m1, "b1": b1, "R2_lin": r2(E, m1 * z + b1)}
+    lin_E = m1 * z + b1
+    # R2_pow, R2_lin, R2_quad and the AICc are all on E itself, so they compare; the power
+    # law is fitted in log space (R2_pow_log: its R^2 there, not comparable to the others)
+    out = {"z": z, "E2_keV": E, "n_pow": n, "A_pow": np.exp(lA), "R2_pow": r2(E, pow_E),
+           "R2_pow_log": r2(lE, n * lz + lA), "AICc_pow": crit(pow_E, 2),
+           "m1": m1, "b1": b1, "R2_lin": r2(E, lin_E), "AICc_lin": crit(lin_E, 2)}
     if len(z) >= 3:
         a2, b2, c2 = np.polyfit(z, E, 2)
-        out.update(a2=a2, b2=b2, c2=c2, R2_quad=r2(E, a2 * z ** 2 + b2 * z + c2))
+        q = a2 * z ** 2 + b2 * z + c2
+        out.update(a2=a2, b2=b2, c2=c2, R2_quad=r2(E, q), AICc_quad=crit(q, 3))
     else:
-        out.update(a2=np.nan, b2=np.nan, c2=np.nan, R2_quad=np.nan)
+        out.update(a2=np.nan, b2=np.nan, c2=np.nan, R2_quad=np.nan, AICc_quad=np.nan)
     return out
 
 
@@ -204,6 +246,8 @@ def collapse_series(peaks: pd.DataFrame, runs, masses: dict, e_C: float,
         u2, ub, ua = u(slow.t_peak), u(slow.t_before), u(slow.t_after)
         r = u2 / u1
         f = fit_through_origin(z, r)
+        f["se_zstar_ols"] = f["se_zstar"]                 # residual scatter only, u1 fixed
+        f["se_zstar"] = bootstrap_zstar(z, u2, u(fast.t_peak))
         out.append({"run": key, "element": sub.element.iloc[0],
                     "energy_mJ": sub.energy_mJ.iloc[0], "z": z, "ratio": r, "u1": u1,
                     "u2": u2, "lo": np.nan_to_num((u2 - ua) / u1, nan=0.0),

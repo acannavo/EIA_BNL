@@ -289,6 +289,12 @@ class StudiesTab(QWidget):
             gl.addWidget(cb)
         self.html_only = QCheckBox("HTML only (faster)")
         gl.addWidget(self.html_only)
+        self.allow_stale = QCheckBox("Allow stale calibrations")
+        self.allow_stale.setToolTip("Make the figures even if a run's calibration is older "
+                                    "than its peaks / inputs / settings (a warning per run "
+                                    "in the log). Off: such a study stops and names the run "
+                                    "to rerun.")
+        gl.addWidget(self.allow_stale)
         gl.addWidget(_btn("Make figures", self.make))
         gl.addWidget(_btn("Export CSV", self.export_csv,
                           "the charge-state time distributions of every run of the study "
@@ -359,7 +365,8 @@ class StudiesTab(QWidget):
     def make(self):
         parts = [p for p, cb in self.parts.items() if cb.isChecked()]
         self.win.runner.run("study", self.name(), "--part", *parts,
-                            *(["--html-only"] if self.html_only.isChecked() else []))
+                            *(["--html-only"] if self.html_only.isChecked() else []),
+                            *(["--allow-stale"] if self.allow_stale.isChecked() else []))
 
     def export_csv(self):
         self.win.runner.run("export", self.name())
@@ -607,7 +614,7 @@ class FitterTab(QWidget):
             n = len(self.s.comps.get(z, []))
             mark = "*" if z in self.s.dirty else ""
             self.zlist.addItem(f"z = {z}{mark}   {n} comp."
-                               + (f"   χ²/dof {x2 / dof:.3g}" if dof > 0 else ""))
+                               + (f"   score/dof {x2 / dof:.3g}" if dof > 0 else ""))
         self.zlist.blockSignals(False)
         self.zlist.setCurrentRow(max(cur, 0))
         self.show_z(self.zlist.currentRow())
@@ -716,7 +723,12 @@ class FitterTab(QWidget):
         ax.legend(fontsize=8, loc="upper right")
         self.canvas.draw_idle()
         x2, dof = s.chi2(z)
-        self.info.setText(f"χ² = {x2:.4g} for {dof} dof" if dof > 0 else "no active component")
+        self.info.setText(f"fit score = {x2:.4g} for {dof} points - 2" if dof > 0
+                          else "no active component")
+        self.info.setToolTip("Sum of (data - model)^2 / max(data, floor) over the windows: a "
+                             "score to compare fits of this spectrum, not a statistical "
+                             "chi-square (the weights are the signal, not measured "
+                             "variances, and the grid points are correlated).")
 
     # ------------------------------------------------------------------ sliders, lock
     def row_changed(self):
