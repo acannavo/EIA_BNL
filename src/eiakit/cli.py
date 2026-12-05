@@ -31,8 +31,9 @@ Command line entry point:  ``eiakit <command>``
                      [--allow-stale]
                                     cross-run figures (PDF, PNG, one HTML page) and tables
                                     in studies/<NAME>/<part>/
-    eiakit snr NAME [--runs KEY ...] [--all]
-                                    S/N of the current EIA peaks (nothing changed) vs the
+    eiakit snr NAME [--runs KEY ...]
+                                    S/N of the current EIA peaks vs the peak-free parts of
+                                    each spectrum (nothing changed), checked against the
                                     [exclude] list -> studies/<NAME>/snr
     eiakit snapshot NAME --label L [--source pipeline|legacy] [--note TEXT]
                                     every paper number of a study -> studies/<NAME>/snapshots
@@ -529,7 +530,7 @@ def cmd_snr(args) -> int:
         return 2
     print(f"{args.name} / S/N of the current EIA peaks (nothing is refitted or changed)")
     res = snr_study(db, args.name, paths.data, paths.studies, paths.fits,
-                    runs=args.runs or None, skip_new=not args.all)
+                    runs=args.runs or None)
     print(f"  -> {res['out']}")
     return 0
 
@@ -892,9 +893,6 @@ def main(argv=None) -> int:
                                    "stage of new runs computes it) -> studies/<study>/snr")
     p.add_argument("name", help="study name")
     p.add_argument("--runs", nargs="+", help="only these runs")
-    p.add_argument("--all", action="store_true",
-                   help="also the runs fitted by the peaks stage (default: skipped, their "
-                        "processed/<run>/10_peaks/fits.csv already has snr)")
     p.set_defaults(func=cmd_snr)
     p = sub.add_parser("snapshot", help="save the paper numbers of a study")
     p.add_argument("name")

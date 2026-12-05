@@ -151,18 +151,26 @@ def test_fit_file_id_tracks_the_store(tmp_path, monkeypatch):
     assert a.startswith("cbs_fit.json:") and fit_file_id(db, run, tmp_path) != a
 
 
-def test_snr_of_current_peaks_matches_the_peaks_stage_formula(tmp_path):
-    """S/N of a synthetic Gaussian dip on white noise: |A| / noise smoothed over the
-    peak width, as peaks.fit_run computes it; the row is kept as it is."""
+def test_snr_free_regions_check_and_summary():
+    """The start of the trace (0 .. first ion) with a pick-up offset is rejected, the
+    pre-trigger kept; the noise is the spread of the accepted peak-free points; the
+    summary compares with [exclude]."""
     import pandas as pd
 
-    from eiakit.peaks import local_noise
-    from eiakit.snr import summarize
+    from eiakit.snr import check_regions, clipped_stats, pooled_std, summarize
     rng = np.random.default_rng(2)
-    t = np.linspace(40e-6, 60e-6, 4000)
-    y = -0.05 * np.exp(-((t - 50e-6) ** 2) / (2 * (0.3e-6) ** 2)) + rng.normal(0, 1e-3, t.size)
-    nz = local_noise(t, y, 50e-6, max(0.3e-6, 50e-6 * 0.02 / 6))
-    assert 0.05 / nz > 20
+    n = 6000
+    y = rng.normal(0, 1e-3, n)
+    code = np.repeat(np.array([1, 2, 3, 0, 3, 4], np.int8), n // 6)
+    y[code == 2] += 0.03                        # light / electrons after the laser
+    y[code == 1] += 2e-4                        # a slightly different baseline: not noise
+    st, use = check_regions(y, code)
+    assert st["pre"]["used"] and not st["early"]["used"]
+    assert "offset" in st["early"]["why"]
+    assert not use[code == 2].any() and use[code == 1].all()
+    assert pooled_std(y, code, use) == pytest.approx(1e-3, rel=0.1)
+    q = np.round(rng.normal(0, 1e-3, 5000) / 4e-4) * 4e-4      # coarse scope steps
+    assert clipped_stats(q)[1] > 5e-4                          # the MAD would be ~0
 
     class R:
         key, target, mass_labels = "r", "Al", [27]
@@ -170,7 +178,9 @@ def test_snr_of_current_peaks_matches_the_peaks_stage_formula(tmp_path):
         class laser:
             energy_mJ = 3.3
     df = pd.DataFrame({"U": [1.0, 2.0, 1.0, 2.0], "m": [27] * 4, "z": [1, 1, 9, 9],
-                       "snr": [50.0, 40.0, 1.0, 0.5], "success": [True] * 4})
+                       "snr_points": [50.0, 40.0, 1.0, 0.5],
+                       "snr_smoothed": [80.0, 60.0, 3.0, 2.0],
+                       "snr_local": [70.0, 50.0, 2.0, 1.0]})
     s = summarize(df, R, {"r": {"all": [1]}}, 3.0).set_index("z")
     assert s.loc[1, "excluded"] == "all" and "excluded but" in s.loc[1, "flag"]
     assert s.loc[9, "n_snr_ok"] == 0 and "kept but" in s.loc[9, "flag"]
