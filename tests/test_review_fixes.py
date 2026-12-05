@@ -149,3 +149,28 @@ def test_fit_file_id_tracks_the_store(tmp_path, monkeypatch):
     a = fit_file_id(db, run, tmp_path)
     p.write_text('{"x": 1}')
     assert a.startswith("cbs_fit.json:") and fit_file_id(db, run, tmp_path) != a
+
+
+def test_snr_of_current_peaks_matches_the_peaks_stage_formula(tmp_path):
+    """S/N of a synthetic Gaussian dip on white noise: |A| / noise smoothed over the
+    peak width, as peaks.fit_run computes it; the row is kept as it is."""
+    import pandas as pd
+
+    from eiakit.peaks import local_noise
+    from eiakit.snr import summarize
+    rng = np.random.default_rng(2)
+    t = np.linspace(40e-6, 60e-6, 4000)
+    y = -0.05 * np.exp(-((t - 50e-6) ** 2) / (2 * (0.3e-6) ** 2)) + rng.normal(0, 1e-3, t.size)
+    nz = local_noise(t, y, 50e-6, max(0.3e-6, 50e-6 * 0.02 / 6))
+    assert 0.05 / nz > 20
+
+    class R:
+        key, target, mass_labels = "r", "Al", [27]
+
+        class laser:
+            energy_mJ = 3.3
+    df = pd.DataFrame({"U": [1.0, 2.0, 1.0, 2.0], "m": [27] * 4, "z": [1, 1, 9, 9],
+                       "snr": [50.0, 40.0, 1.0, 0.5], "success": [True] * 4})
+    s = summarize(df, R, {"r": {"all": [1]}}, 3.0).set_index("z")
+    assert s.loc[1, "excluded"] == "all" and "excluded but" in s.loc[1, "flag"]
+    assert s.loc[9, "n_snr_ok"] == 0 and "kept but" in s.loc[9, "flag"]

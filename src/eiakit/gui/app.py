@@ -300,6 +300,10 @@ class StudiesTab(QWidget):
                           "the charge-state time distributions of every run of the study "
                           "(and the measured points) as CSV in studies/<study>/export; "
                           "flight length and 'yield x z' are stated in each file"))
+        gl.addWidget(_btn("S/N check", self.snr_check,
+                          "S/N of the current EIA peaks of every run (as the peaks stage "
+                          "computes it for new runs), compared with the [exclude] list: "
+                          "studies/<study>/snr. Nothing is refitted or changed."))
         gl.addWidget(_btn("Method studies (Step 12)", self.methods,
                           "eiakit methods: z̄ systematics, calibration, sensitivity, FC, shots"))
         gl.addStretch()
@@ -367,6 +371,9 @@ class StudiesTab(QWidget):
         self.win.runner.run("study", self.name(), "--part", *parts,
                             *(["--html-only"] if self.html_only.isChecked() else []),
                             *(["--allow-stale"] if self.allow_stale.isChecked() else []))
+
+    def snr_check(self):
+        self.win.runner.run("snr", self.name())
 
     def export_csv(self):
         self.win.runner.run("export", self.name())
