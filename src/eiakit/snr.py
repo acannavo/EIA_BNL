@@ -36,7 +36,18 @@ Nothing is refitted or changed: the rows are the ones the calibration reads
 (calibration.prepare_rows); each keeps its TOF and Yield (= A); only sigma and B, which
 the Output files do not store, come from a fit with the position and the height locked.
 
+PER CBS COMPONENT (the check of the CBS exclusion list): for every component of the run's
+CBS fit, the measured EIA point at its maximum (the PEAK sample the fit records; else the
+point nearest the picked t_peak) gives the voltage where the maximum was measured; the S/N
+of the component is the S/N of that charge state at that voltage (|A| / noise_points of
+that spectrum's peak-free regions). Also: how many of the component's points (inside its
+fit window) reach min_snr.
+
 Outputs (studies/<study>/snr/, never in processed/ or fits/, which the pipeline reads):
+  <run>_components.csv  one row per CBS component: z, component, peak time, voltage,
+                        S/N there, points in the window reaching min_snr, [exclude]
+  snr_components.csv    the same for every run, with the flag
+  snr_components.png    S/N at the peak of every component, excluded ones marked
   <run>_fits.csv      one row per peak line and voltage
   <run>_regions.csv   per voltage: the free regions, their points / median / spread, used
   snr_summary.csv     per (run, mass label, z): voltages, how many reach min_snr, max /
@@ -268,6 +279,73 @@ def snr_run(db, run, data_root, fits_root=None, min_snr: float | None = None,
     return df, rg
 
 
+def snr_components(db, run, data_root, fits_root, df: pd.DataFrame, exclude: dict,
+                   min_snr: float) -> pd.DataFrame:
+    """S/N of every CBS component at the voltage where its maximum was measured."""
+    from .calibration import prepare_rows
+    from .cbs_store import load_fit
+    fit = load_fit(db, run, data_root, fits_root)
+    prep = prepare_rows(db, run, data_root)
+    allrows = prep.get("rows") if "error" not in prep else None
+    cols = ["run", "element", "energy_mJ", "z", "cbs", "component", "t_peak_us",
+            "t_source", "U", "dt_us", "Yield", "noise_points", "snr_points",
+            "snr_smoothed", "win_points", "win_snr_ok", "excluded", "flag"]
+    if fit is None or df.empty:
+        return pd.DataFrame(columns=cols)
+    names = run.cbs_names
+    ex = exclude.get(run.key, {})
+    tgt = df[df.m.isin([int(m) for m in run.mass_labels]) & df.snr_points.notna()]
+    out = []
+    for c in sorted(fit.components, key=lambda c: (c.z, c.cbs)):
+        comp = names.get(c.cbs, f"cbs{c.cbs}")
+        t_pk = (c.triplet or {}).get("PEAK", {}).get("t", np.nan)
+        src = "PEAK sample"
+        if not np.isfinite(t_pk):
+            t_pk, src = c.picks.get("t_peak", np.nan), "picked t_peak"
+        rec = {"run": run.key, "element": run.target, "energy_mJ": run.laser.energy_mJ,
+               "z": int(c.z), "cbs": int(c.cbs), "component": comp, "t_peak_us": t_pk,
+               "t_source": src}
+        tol = 5e-3 * abs(t_pk) if np.isfinite(t_pk) else 0.0
+        # voltage of the measured point at the peak: from all the peak rows (also the
+        # voltages without raw shots here)
+        if np.isfinite(t_pk) and allrows is not None:
+            a = allrows[(allrows.z == c.z) & allrows.m.isin([int(m) for m in run.mass_labels])]
+            if len(a):
+                j = (a.TOF * 1e6 - t_pk).abs().idxmin()
+                if abs(a.TOF[j] * 1e6 - t_pk) <= tol:
+                    rec.update(U=float(a.U[j]), dt_us=float(a.TOF[j] * 1e6 - t_pk))
+        sub = tgt[tgt.z == c.z]
+        if np.isfinite(rec.get("U", np.nan)) and len(sub):
+            # the point of that voltage (the target label with the larger peak)
+            hit = sub[np.isclose(sub.U, rec["U"]) & ((sub.TOF * 1e6 - t_pk).abs() <= tol)]
+            if len(hit):
+                r = hit.loc[hit.Yield.abs().idxmax()]
+                rec.update(Yield=float(r.Yield), noise_points=float(r.noise_points),
+                           snr_points=float(r.snr_points),
+                           snr_smoothed=float(r.snr_smoothed))
+        if len(sub):
+            sub = sub.loc[sub.Yield.abs().groupby(sub.U).idxmax()]
+            wl, wr = c.window.get("win_left", np.nan), c.window.get("win_right", np.nan)
+            if np.isfinite(wl) and np.isfinite(wr):
+                w = sub[(sub.TOF * 1e6 >= wl) & (sub.TOF * 1e6 <= wr)]
+                rec.update(win_points=len(w), win_snr_ok=int((w.snr_points >= min_snr).sum()))
+        excl = "all" if c.z in ex.get("all", []) else (comp if c.z in ex.get(comp, [])
+                                                         else "")
+        snr = rec.get("snr_points", np.nan)
+        flag = ""
+        if np.isfinite(snr):
+            if excl and snr >= min_snr:
+                flag = "excluded but its peak reaches min S/N"
+            elif not excl and snr < min_snr:
+                flag = "kept but its peak is below min S/N"
+        elif not np.isfinite(rec.get("U", np.nan)):
+            flag = "no measured point at the peak"
+        else:
+            flag = f"no raw SEM shots at U = {rec['U']:g} V"
+        out.append({**rec, "excluded": excl, "flag": flag})
+    return pd.DataFrame(out, columns=cols)
+
+
 def summarize(df: pd.DataFrame, run, exclude: dict, min_snr: float) -> pd.DataFrame:
     """Per (mass label, z) of one run: snr_points over the voltages and [exclude]."""
     ex = exclude.get(run.key, {})
@@ -304,7 +382,7 @@ def snr_study(db, study_name, data_root, studies_root, fits_root=None, runs=None
     out = Path(studies_root) / study_name / "snr"
     out.mkdir(parents=True, exist_ok=True)
     keys = runs or st.all_runs()
-    summ, regs, files = [], [], []
+    summ, regs, comps, files = [], [], [], []
     for key in keys:
         run = db.run(key)
         try:
@@ -326,9 +404,28 @@ def snr_study(db, study_name, data_root, studies_root, fits_root=None, runs=None
         log(f"     peaks: {len(df)} lines, {int(df.weak.sum())} below S/N {min_snr:g}; "
             f"charge states with a voltage >= {min_snr:g}: "
             f"{sorted(t[t.n_snr_ok > 0].z.tolist())}")
-        for r in t[t.flag != ""].itertuples():
-            log(f"     z = {r.z}: {r.flag} (max S/N {r.max_snr:.1f}, "
-                f"{r.n_snr_ok}/{r.voltages} voltages)")
+        try:
+            cp = snr_components(db, run, data_root, fits_root, df, st.exclude, min_snr)
+        except Exception as exc:                     # noqa: BLE001 - report and go on
+            log(f"     CBS components: not evaluated ({exc})")
+            cp = pd.DataFrame()
+        if cp.empty:
+            log("     CBS components: no CBS fit found")
+            continue
+        cp.to_csv(out / f"{key}_components.csv", index=False)
+        files.append(out / f"{key}_components.csv")
+        comps.append(cp)
+        for r in cp.itertuples():
+            mark = f"  <- {r.flag}" if r.flag else ""
+            excl = f" [excluded: {r.excluded}]" if r.excluded else ""
+            sn = f"S/N {r.snr_points:7.1f}" if np.isfinite(r.snr_points) else "S/N     -  "
+            log(f"     z = {r.z:2d} {r.component:<10s} peak {r.t_peak_us:8.2f} us at "
+                f"U = {r.U:g} V: {sn}{excl}{mark}")
+    if comps:
+        ct = pd.concat(comps, ignore_index=True)
+        ct.to_csv(out / "snr_components.csv", index=False)
+        files += [out / "snr_components.csv",
+                  _components_figure(ct, min_snr, out / "snr_components.png")]
     tab = pd.concat(summ, ignore_index=True) if summ else pd.DataFrame()
     tab.to_csv(out / "snr_summary.csv", index=False)
     files.append(out / "snr_summary.csv")
@@ -375,6 +472,36 @@ def _figure(tab: pd.DataFrame, min_snr: float, path: Path) -> Path:
         ax.set_title(f"{key}: {r.element}, {r.energy_mJ:g} mJ", fontsize=9, loc="left")
         ax.set_ylabel("max S/N")
     axes[0, 0].legend(fontsize=7, loc="upper right")
+    axes[-1, 0].set_xlabel("charge state z")
+    fig.tight_layout()
+    fig.savefig(path, dpi=130)
+    plt.close(fig)
+    return path
+
+
+def _components_figure(ct: pd.DataFrame, min_snr: float, path: Path) -> Path:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    runs = list(dict.fromkeys(ct.run))
+    fig, axes = plt.subplots(len(runs), 1, figsize=(7, 1.9 * len(runs)), sharex=True,
+                             squeeze=False)
+    comps = list(dict.fromkeys(ct.component))
+    for ax, key in zip(axes[:, 0], runs, strict=True):
+        t = ct[ct.run == key]
+        for i, comp in enumerate(comps):
+            g = t[t.component == comp]
+            x = g.z + (i - (len(comps) - 1) / 2) * 0.25
+            ex = g.excluded != ""
+            ax.plot(x[~ex], g.snr_points[~ex], "o", color=f"C{i}", ms=5, label=comp)
+            ax.plot(x[ex], g.snr_points[ex], "x", color=f"C{i}", ms=6,
+                    label=f"{comp} (excluded)")
+        ax.axhline(min_snr, color="C3", lw=1, ls="--")
+        ax.set_yscale("log")
+        r = t.iloc[0]
+        ax.set_title(f"{key}: {r.element}, {r.energy_mJ:g} mJ", fontsize=9, loc="left")
+        ax.set_ylabel("S/N at peak")
+        ax.legend(fontsize=6, ncol=4, loc="lower left")
     axes[-1, 0].set_xlabel("charge state z")
     fig.tight_layout()
     fig.savefig(path, dpi=130)

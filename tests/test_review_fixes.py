@@ -184,3 +184,41 @@ def test_snr_free_regions_check_and_summary():
     s = summarize(df, R, {"r": {"all": [1]}}, 3.0).set_index("z")
     assert s.loc[1, "excluded"] == "all" and "excluded but" in s.loc[1, "flag"]
     assert s.loc[9, "n_snr_ok"] == 0 and "kept but" in s.loc[9, "flag"]
+
+
+def test_snr_per_cbs_component_uses_the_voltage_of_its_peak(monkeypatch):
+    """Each component takes the S/N of the measured point at its maximum (the PEAK sample
+    of the fit), at that point's voltage; exclusions are compared per component."""
+    import pandas as pd
+
+    from eiakit import calibration, cbs_store
+    from eiakit.legacy import CBSComponent
+    from eiakit.snr import snr_components
+
+    class R:
+        key, target, mass_labels = "r", "Nb", [92]
+        cbs_names = {1: "fast", 2: "slow"}
+
+        class laser:
+            energy_mJ = 780.0
+    comps = [CBSComponent(z=1, cbs=1, triplet={"PEAK": {"t": 40.0}},
+                          window={"win_left": 35.0, "win_right": 45.0}),
+             CBSComponent(z=1, cbs=2, triplet={"PEAK": {"t": 200.0}},
+                          window={"win_left": 150.0, "win_right": 260.0})]
+
+    class F:
+        components = comps
+    monkeypatch.setattr(cbs_store, "load_fit", lambda *a: F)
+    rows = pd.DataFrame({"m": [92] * 4, "z": [1] * 4, "U": [10.0, 20.0, 200.0, 300.0],
+                         "TOF": [200e-6, 180e-6, 40e-6, 38e-6]})
+    monkeypatch.setattr(calibration, "prepare_rows", lambda *a: {"rows": rows})
+    df = rows.assign(Yield=[-0.01, -0.02, -0.5, -0.1],
+                     noise_points=[0.005, 0.005, 0.001, 0.001],
+                     snr_points=[2.0, 4.0, 500.0, 100.0], snr_smoothed=1.0)
+    c = snr_components(None, R, None, None, df, {"r": {"fast": [1]}}, 3.0).set_index(
+        "component")
+    assert c.loc["fast", "U"] == 200.0 and c.loc["fast", "snr_points"] == 500.0
+    assert c.loc["fast", "excluded"] == "fast" and "excluded but" in c.loc["fast", "flag"]
+    assert c.loc["slow", "U"] == 10.0 and c.loc["slow", "snr_points"] == 2.0
+    assert "kept but" in c.loc["slow", "flag"]
+    assert c.loc["slow", "win_points"] == 2 and c.loc["slow", "win_snr_ok"] == 1
