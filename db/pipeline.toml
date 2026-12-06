@@ -95,7 +95,7 @@ zbar_from_study = "PRL_AlNb"   # z-bar fit window (e_min/e_max per target, lower
 # Peaks tab and the peaks stage of new runs (not the untitled28 replay of old runs).
 # A voltage's own choice (Peaks tab, saved) or the run's defaults
 # (fits/<run>/peaks/defaults.json, "Use for all voltages") win over these.
-min_snr    = 3.0       # new runs: a line whose height is below min_snr x the local noise
+min_snr    = 2.5       # new runs: a line whose height is below min_snr x the local noise
                        # (signal smoothed over the peak width, robust spread within
                        # +/- 8 % of t) is left out; 0 = off. Old runs: 0 unless chosen.
 mu_bound_s = 150e-9    # a peak may move this far from its window centre, and never out
